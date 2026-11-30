@@ -8,7 +8,7 @@
 var YDC = (function () {
   'use strict';
 
-  var VERSION = '1.0.0';
+  var VERSION = '1.1.0';
 
   var MODE = { YDC: 'ydc', OJANG: 'ojang', TEAM: 'team', UPDOWN: 'updown' };
   function isTeamOnlyMode(m) { return m === MODE.TEAM || m === MODE.UPDOWN; }
@@ -64,20 +64,38 @@ var YDC = (function () {
     return { map: map, unique: unique };
   }
 
-  /* YDC 모드: 후보 중 가장 큰 배율 하나만 적용 (중첩 없음) */
-  function ydcAnalysis(scores) {
+  /* YDC 모드 게임률: 후보 중 가장 큰 하나만 적용 (중첩 없음)
+   *  - 스트레이트(서로 다른 연속 타수) → ×4
+   *  - 전원 같은 타수 → ×5
+   *  - 전원 파 → 타당 ₩10,000 (기본 배팅과 상관없는 고정 금액 규칙, 우선 적용)
+   *  - 전원 버디 → 타당 ₩100,000 (기본 배팅과 상관없는 고정 금액 규칙, 우선 적용)
+   *  - 3명 동타 ×3 · 2명 동타 ×2 · -1 이하 또는 +3 이상 ×2
+   *
+   * unitBet 이 있으면 그 홀의 타당 금액(₩/타)을 그 값으로 고정하고, mult 는
+   * 기본 배팅 대비 비율(화면 표시용)이다. 실제 금액 계산은 unitOf 를 쓴다.
+   */
+  function ydcAnalysis(scores, base) {
     var list = (scores || []).map(clampScore);
-    if (!list.length) return { mult: 1, notes: ['배율 없음 → ×1'], candidates: [1] };
+    var b = num(base);
+    if (!list.length) return { mult: 1, unitBet: null, notes: ['배율 없음 → ×1'], candidates: [1] };
     var c = countsOf(list);
     var n = list.length;
     var anyEdge = list.some(function (s) { return s <= -1 || s >= 3; });
-    var allZero = list.every(function (s) { return s === 0; });
     var cands = [1];
     var notes = [];
+    var unitBet = null;
 
     if (c.unique.length === 1) {
-      if (allZero) { cands.push(10); notes.push('전원 파 → ×10'); }
-      else { cands.push(5); notes.push('전원 같은 타수 → ×5'); }
+      if (list[0] === 0) {
+        unitBet = 10000;
+        notes.push('전원 파 → 타당 ' + won(10000));
+      } else if (list[0] === -1) {
+        unitBet = 100000;
+        notes.push('전원 버디 → 타당 ' + won(100000));
+      } else {
+        cands.push(5);
+        notes.push('전원 같은 타수 → ×5');
+      }
     } else {
       var tie3 = false, tie2 = false;
       c.unique.forEach(function (v) {
@@ -89,13 +107,16 @@ var YDC = (function () {
       if (c.unique.length === n) {
         var mn = Math.min.apply(null, c.unique);
         var mx = Math.max.apply(null, c.unique);
-        if (mx - mn + 1 === n) { cands.push(5); notes.push('스트레이트 → ×5'); }
+        if (mx - mn + 1 === n) { cands.push(4); notes.push('스트레이트 → ×4'); }
       }
+      if (anyEdge) { cands.push(2); notes.push('-1 이하 또는 +3 이상 발생 → ×2'); }
     }
-    if (anyEdge) { cands.push(2); notes.push('-1 이하 또는 +3 이상 발생 → ×2'); }
 
     return {
-      mult: Math.max.apply(null, cands),
+      mult: unitBet != null
+        ? (b > 0 ? Math.round((unitBet / b) * 100) / 100 : 1)
+        : Math.max.apply(null, cands),
+      unitBet: unitBet,
       notes: notes.length ? notes : ['배율 없음 → ×1'],
       candidates: cands
     };
@@ -104,7 +125,7 @@ var YDC = (function () {
   /* 오장(스탠다드) 모드 */
   function ojangAnalysis(scores) {
     var list = (scores || []).map(clampScore);
-    if (!list.length) return { mult: 1, notes: ['배율 없음 → ×1'], candidates: [1] };
+    if (!list.length) return { mult: 1, unitBet: null, notes: ['배율 없음 → ×1'], candidates: [1] };
     var notes = [];
     if (list.some(function (s) { return s <= -1; })) notes.push('언더파 발생 → ×2');
     if (list.some(function (s) { return s >= 3; })) notes.push('+3 이상 발생 → ×2');
@@ -113,17 +134,24 @@ var YDC = (function () {
     if (cnt >= 2) notes.push('최저 타수 동타 → ×2');
     return {
       mult: notes.length ? 2 : 1,
+      unitBet: null,
       notes: notes.length ? notes : ['배율 없음 → ×1'],
       candidates: notes.length ? [1, 2] : [1]
     };
   }
 
-  function analysisFor(mode, scores) {
-    return mode === MODE.OJANG ? ojangAnalysis(scores) : ydcAnalysis(scores);
+  function analysisFor(mode, scores, base) {
+    return mode === MODE.OJANG ? ojangAnalysis(scores) : ydcAnalysis(scores, base);
   }
 
-  function nextMultiplier(mode, scores) {
-    return analysisFor(mode, scores).mult;
+  function nextMultiplier(mode, scores, base) {
+    return analysisFor(mode, scores, base).mult;
+  }
+
+  /* 이 홀 타당 금액(₩/타): 고정 금액 규칙이면 그 금액, 아니면 기본 배팅 × 배율 */
+  function unitOf(analysis, base) {
+    if (analysis && analysis.unitBet != null) return num(analysis.unitBet);
+    return num(base) * num(analysis && analysis.mult != null ? analysis.mult : 1);
   }
 
   /* ------------------------------------------------------- 홀 기본 정산 */
@@ -132,10 +160,11 @@ var YDC = (function () {
    * 모든 짝이 서로 정산: (타수 차) × 기본 배팅 × 배율
    * 낮은 타수(잘 친 사람)가 받는다.
    */
-  function settlementForHole(scores, base, mult) {
+  function settlementForHole(scores, base, mult, unitOverride) {
     var n = scores.length;
     var pairwise = [];
     var netMoney = [];
+    var rate = unitOverride != null ? num(unitOverride) : num(base) * num(mult);
     for (var i = 0; i < n; i++) netMoney.push(0);
 
     for (var a = 0; a < n; a++) {
@@ -144,7 +173,7 @@ var YDC = (function () {
         var better = scores[a] < scores[b] ? a : b;
         var worse = scores[a] < scores[b] ? b : a;
         var diff = Math.abs(scores[a] - scores[b]);
-        var amount = diff * num(base) * num(mult);
+        var amount = diff * rate;
         pairwise.push({ from: worse, to: better, amount: amount });
         netMoney[worse] -= amount;
         netMoney[better] += amount;
@@ -154,13 +183,14 @@ var YDC = (function () {
   }
 
   /** 언더파 보너스: 버디/이글/-3 은 나보다 못 친 모든 사람에게 각각 받는다. */
-  function performanceTransfers(scores, base, mult) {
+  function performanceTransfers(scores, base, mult, unitOverride) {
     var out = [];
     var n = scores.length;
+    var rate = unitOverride != null ? num(unitOverride) : num(base) * num(mult);
     for (var i = 0; i < n; i++) {
       var units = underParUnits(scores[i]);
       if (!units) continue;
-      var amount = units * num(base) * num(mult);
+      var amount = units * rate;
       for (var j = 0; j < n; j++) {
         if (scores[j] > scores[i]) {
           out.push({ from: j, to: i, amount: amount, side: 'performance', units: units });
@@ -199,9 +229,10 @@ var YDC = (function () {
 
   /* ---------------------------------------------------- 니어 / 롱기 정산 */
 
-  /** 지급 단위 = (이월 횟수 + 1) × 기본 배팅 × 배율 */
-  function sideUnit(potCount, base, mult) {
-    return (Math.max(0, num(potCount)) + 1) * num(base) * num(mult);
+  /** 지급 단위 = (이월 횟수 + 1) × 타당 금액(기본 × 배율, 고정 금액 규칙이면 그 금액) */
+  function sideUnit(potCount, base, mult, unitOverride) {
+    var rate = unitOverride != null ? num(unitOverride) : num(base) * num(mult);
+    return (Math.max(0, num(potCount)) + 1) * rate;
   }
 
   /* ------------------------------------------------------- 오너(티 순서) */
@@ -370,8 +401,8 @@ var YDC = (function () {
     r.history.forEach(function (entry) {
       var scores = entry.scores.slice();
       var ruleAnalysis = prevScores
-        ? analysisFor(mode, prevScores)
-        : { mult: 1, notes: ['첫 홀 · 기본 배율'], candidates: [1] };
+        ? analysisFor(mode, prevScores, base)
+        : { mult: 1, unitBet: null, notes: ['첫 홀 · 기본 배율'], candidates: [1] };
 
       // 오장 모드 수동 더블: 규칙 배율이 2 미만일 때만, 1홀 1회, 1인 2회까지
       var doubleBy = null;
@@ -385,9 +416,12 @@ var YDC = (function () {
       }
 
       var mult = doubleBy ? 2 : ruleAnalysis.mult;
+      // 전원 파 / 전원 버디는 기본 배팅과 상관없이 타당 금액이 고정된다(오장 더블과는 함께 쓰이지 않음).
+      var unitBet = doubleBy ? null : ruleAnalysis.unitBet;
+      var unit = doubleBy ? base * 2 : unitOf(ruleAnalysis, base);
 
-      var settlement = settlementForHole(scores, base, mult);
-      var perfIdx = performanceTransfers(scores, base, mult);
+      var settlement = settlementForHole(scores, base, mult, unitBet);
+      var perfIdx = performanceTransfers(scores, base, mult, unitBet);
 
       // 모든 이체 내역은 선수 uid 기준으로 통일한다(화면·공유가 그대로 쓴다).
       var pairwise = settlement.pairwise.map(function (t) {
@@ -412,7 +446,7 @@ var YDC = (function () {
 
         if (decision === 'paid') {
           if (winners.length) {
-            out.unit = sideUnit(sidePot[type], base, mult);
+            out.unit = sideUnit(sidePot[type], base, mult, unitBet);
             out.potPaid = sidePot[type] + 1;
             var each = Math.round(out.unit / winners.length);
             var payers = entry.uids.filter(function (u) { return winners.indexOf(u) === -1; });
@@ -461,13 +495,15 @@ var YDC = (function () {
         return { from: entry.uids[t.from], to: entry.uids[t.to], amount: t.amount };
       });
 
-      var nextAnalysis = analysisFor(mode, scores);
+      var nextAnalysis = analysisFor(mode, scores, base);
 
       holes.push({
         hole: entry.hole,
         uids: entry.uids.slice(),
         scores: scores,
         mult: mult,
+        unit: unit,
+        unitBet: unitBet,
         ruleMult: ruleAnalysis.mult,
         multNotes: ruleAnalysis.notes,
         doubleBy: doubleBy,
@@ -478,6 +514,8 @@ var YDC = (function () {
         transfers: transfers,
         simplified: holeSimplified,
         nextMult: nextAnalysis.mult,
+        nextUnit: unitOf(nextAnalysis, base),
+        nextUnitBet: nextAnalysis.unitBet,
         nextNotes: nextAnalysis.notes,
         note: entry.note || ''
       });
@@ -716,7 +754,7 @@ var YDC = (function () {
         settlements: finalSettlements,
         holeOnlySettlements: holeOnlySettlements
       },
-      nextAnalysis: last ? analysisFor(mode, last.scores) : { mult: 1, notes: ['첫 홀 · 기본 배율'], candidates: [1] }
+      nextAnalysis: last ? analysisFor(mode, last.scores, base) : { mult: 1, unitBet: null, notes: ['첫 홀 · 기본 배율'], candidates: [1] }
     };
   }
 
@@ -801,7 +839,7 @@ var YDC = (function () {
       lines.push('');
       lines.push('■ 홀별 배율');
       var parts = view.holes.map(function (h) {
-        return 'H' + h.hole + ' ×' + h.mult;
+        return 'H' + h.hole + ' ' + (h.unitBet != null ? won(h.unitBet) + '/타' : '×' + h.mult);
       });
       lines.push(parts.join(' · '));
     }
@@ -846,6 +884,7 @@ var YDC = (function () {
     ojangAnalysis: ojangAnalysis,
     analysisFor: analysisFor,
     nextMultiplier: nextMultiplier,
+    unitOf: unitOf,
     settlementForHole: settlementForHole,
     performanceTransfers: performanceTransfers,
     simplifyTransfers: simplifyTransfers,
